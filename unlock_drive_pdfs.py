@@ -8,7 +8,7 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 SOURCE_FOLDER_ID = "16nAdCOo-XF66rVkcFCeTnejJxEZmALGa"
 ARCHIVE_FOLDER_ID = "1Wr7vq4IVCUGf5YUVEXtzfIP4UCTyrDDa"
-PDF_PASSWORD = os.environ["7512255052083"]
+PDF_PASSWORD = os.environ.get("PDF_PASSWORD", "")
 SERVICE_ACCOUNT_JSON = os.environ["GDRIVE_SA_JSON"]
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
