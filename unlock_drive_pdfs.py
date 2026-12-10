@@ -1,33 +1,44 @@
 import io
-import json
 import os
 from pypdf import PdfReader, PdfWriter
-from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 SOURCE_FOLDER_ID = "16nAdCOo-XF66rVkcFCeTnejJxEZmALGa"
 ARCHIVE_FOLDER_ID = "1Wr7vq4IVCUGf5YUVEXtzfIP4UCTyrDDa"
-# Optional: if updating a single pre-existing file owned/shared with the SA, set its Drive file ID
-UNLOCKED_FILE_ID = os.environ.get("UNLOCKED_FILE_ID", "").strip()
 
 PDF_PASSWORD = os.environ.get("PDF_PASSWORD", "")
-SERVICE_ACCOUNT_JSON = os.environ["GDRIVE_SA_JSON"]
+GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
+GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
+GOOGLE_REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
-service_account_info = json.loads(SERVICE_ACCOUNT_JSON)
-creds = service_account.Credentials.from_service_account_info(
-    service_account_info,
+TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+creds = Credentials(
+    token=None,
+    refresh_token=GOOGLE_REFRESH_TOKEN,
+    token_uri=TOKEN_URI,
+    client_id=GOOGLE_CLIENT_ID,
+    client_secret=GOOGLE_CLIENT_SECRET,
     scopes=SCOPES,
 )
+creds.refresh(Request())
+
 drive_service = build("drive", "v3", credentials=creds)
 
 query = f"'{SOURCE_FOLDER_ID}' in parents and mimeType = 'application/pdf' and trashed = false"
-results = drive_service.files().list(
-    q=query,
-    fields="files(id, name, parents)",
-    pageSize=1000,
-).execute()
+results = (
+    drive_service.files()
+    .list(
+        q=query,
+        fields="files(id, name, parents)",
+        pageSize=1000,
+    )
+    .execute()
+)
 pdf_files = results.get("files", [])
 
 print(f"Found {len(pdf_files)} PDF(s) in source folder.")
@@ -62,42 +73,11 @@ for f in pdf_files:
     unlocked_stream.seek(0)
 
     media = MediaIoBaseUpload(unlocked_stream, mimetype="application/pdf", resumable=True)
-
-    # Option B: Update an existing file in place instead of creating a new file
-    # (avoids "Service Accounts do not have storage quota" on personal Drive).
-    # If UNLOCKED_FILE_ID is not set, look for an existing unlocked copy with the same name
-    # in SOURCE_FOLDER_ID that is not the locked source file itself.
-    target_update_id = UNLOCKED_FILE_ID
-    if not target_update_id:
-        existing_query = (
-            f"'{SOURCE_FOLDER_ID}' in parents and name = '{file_name}' "
-            f"and mimeType = 'application/pdf' and trashed = false"
-        )
-        existing_res = drive_service.files().list(
-            q=existing_query,
-            fields="files(id, name)",
-            pageSize=10,
-        ).execute()
-        for candidate in existing_res.get("files", []):
-            if candidate["id"] != file_id:
-                target_update_id = candidate["id"]
-                break
-
-    if target_update_id:
-        drive_service.files().update(
-            fileId=target_update_id,
-            media_body=media,
-            fields="id, name",
-        ).execute()
-        print(f"[UNLOCKED] Updated existing file ({target_update_id}) for: {file_name}")
-    else:
-        print(
-            f"[WARN] No pre-existing target file ID found for {file_name}. "
-            "On a personal Google Drive, a service account cannot create new files without a Shared Drive "
-            "or OAuth user credentials. Share a placeholder PDF with the service account (Editor) and set "
-            "UNLOCKED_FILE_ID, or use OAuth user credentials."
-        )
-        continue
+    drive_service.files().create(
+        body={"name": file_name, "parents": [SOURCE_FOLDER_ID]},
+        media_body=media,
+        fields="id, name",
+    ).execute()
 
     previous_parents = ",".join(f.get("parents", []))
     drive_service.files().update(
@@ -107,4 +87,4 @@ for f in pdf_files:
         fields="id, parents",
     ).execute()
 
-    print(f"[ARCHIVED] Moved original locked PDF to archive folder: {file_name}")
+    print(f"[UNLOCKED] Saved unlocked copy and archived original: {file_name}")
