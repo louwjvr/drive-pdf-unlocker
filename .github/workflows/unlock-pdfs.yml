@@ -29,6 +29,6 @@ jobs:
       - name: Run unlock_drive_pdfs.py
         env:
           PDF_PASSWORD: ${{ secrets.PDF_PASSWORD }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
           DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
         run: python unlock_drive_pdfs.py
