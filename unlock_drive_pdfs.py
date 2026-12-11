@@ -1,90 +1,229 @@
-import io
+import json
 import os
-from pypdf import PdfReader, PdfWriter
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
+import tempfile
+from pathlib import Path
+
+from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
-
-SOURCE_FOLDER_ID = "16nAdCOo-XF66rVkcFCeTnejJxEZmALGa"
-ARCHIVE_FOLDER_ID = "1Wr7vq4IVCUGf5YUVEXtzfIP4UCTyrDDa"
-
-PDF_PASSWORD = os.environ.get("PDF_PASSWORD", "")
-GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
-GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
-GOOGLE_REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from pypdf import PdfReader, PdfWriter
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
-TOKEN_URI = "https://oauth2.googleapis.com/token"
+LOCKED_SUBFOLDER_NAME = "Locked"
+DEFAULT_FOLDERS_FILE = Path("folders.json")
 
-creds = Credentials(
-    token=None,
-    refresh_token=GOOGLE_REFRESH_TOKEN,
-    token_uri=TOKEN_URI,
-    client_id=GOOGLE_CLIENT_ID,
-    client_secret=GOOGLE_CLIENT_SECRET,
-    scopes=SCOPES,
-)
-creds.refresh(Request())
 
-drive_service = build("drive", "v3", credentials=creds)
-
-query = f"'{SOURCE_FOLDER_ID}' in parents and mimeType = 'application/pdf' and trashed = false"
-results = (
-    drive_service.files()
-    .list(
-        q=query,
-        fields="files(id, name, parents)",
-        pageSize=1000,
+def get_drive_service():
+    creds_info = json.loads(os.environ["GDRIVE_SA_JSON"])
+    creds = service_account.Credentials.from_service_account_info(
+        creds_info, scopes=SCOPES
     )
-    .execute()
-)
-pdf_files = results.get("files", [])
+    return build("drive", "v3", credentials=creds)
 
-print(f"Found {len(pdf_files)} PDF(s) in source folder.")
 
-for f in pdf_files:
-    file_id = f["id"]
-    file_name = f["name"]
+def escape_q(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
 
-    request = drive_service.files().get_media(fileId=file_id)
-    fh = io.BytesIO()
-    downloader = MediaIoBaseDownload(fh, request)
-    done = False
-    while not done:
-        _, done = downloader.next_chunk()
-    fh.seek(0)
 
-    reader = PdfReader(fh)
+def load_watched_folders() -> list[dict[str, str]]:
+    """
+    Loads watched folders from:
+      1) DRIVE_FOLDERS_JSON env var (JSON list of {"name": "...", "id": "..."})
+      2) folders.json in repo root (JSON list of {"name": "...", "id": "..."})
+      3) DRIVE_FOLDER_ID env var fallback (single unnamed folder)
+    """
+    raw_json = os.environ.get("DRIVE_FOLDERS_JSON", "").strip()
+    entries = None
+
+    if raw_json:
+        entries = json.loads(raw_json)
+    elif DEFAULT_FOLDERS_FILE.exists():
+        entries = json.loads(DEFAULT_FOLDERS_FILE.read_text(encoding="utf-8"))
+
+    folders: list[dict[str, str]] = []
+    if isinstance(entries, list):
+        for idx, item in enumerate(entries, start=1):
+            if not isinstance(item, dict):
+                continue
+            folder_id = str(item.get("id", "")).strip()
+            if not folder_id or folder_id.startswith("PASTE_"):
+                continue
+            name = str(item.get("name") or f"Folder {idx}").strip()
+            folders.append({"name": name, "id": folder_id})
+
+    if not folders:
+        single_id = os.environ.get("DRIVE_FOLDER_ID", "").strip()
+        if single_id:
+            folders.append({"name": "Default Folder", "id": single_id})
+
+    if not folders:
+        raise ValueError(
+            "No valid folders configured. Add entries to folders.json or set DRIVE_FOLDERS_JSON / DRIVE_FOLDER_ID."
+        )
+
+    return folders
+
+
+def find_or_create_locked_folder(service, parent_id: str) -> str:
+    query = (
+        f"'{escape_q(parent_id)}' in parents and "
+        f"name = '{escape_q(LOCKED_SUBFOLDER_NAME)}' and "
+        "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = service.files().list(q=query, fields="files(id, name)", pageSize=10).execute()
+    files = res.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    created = (
+        service.files()
+        .create(
+            body={
+                "name": LOCKED_SUBFOLDER_NAME,
+                "mimeType": "application/vnd.google-apps.folder",
+                "parents": [parent_id],
+            },
+            fields="id",
+        )
+        .execute()
+    )
+    return created["id"]
+
+
+def file_exists_in_folder(service, folder_id: str, name: str) -> bool:
+    query = (
+        f"'{escape_q(folder_id)}' in parents and "
+        f"name = '{escape_q(name)}' and trashed = false"
+    )
+    res = service.files().list(q=query, fields="files(id)", pageSize=1).execute()
+    return len(res.get("files", [])) > 0
+
+
+def list_candidate_pdfs(service, folder_id: str) -> list[dict]:
+    query = (
+        f"'{escape_q(folder_id)}' in parents and "
+        "mimeType = 'application/pdf' and trashed = false"
+    )
+    items = []
+    page_token = None
+    while True:
+        res = (
+            service.files()
+            .list(
+                q=query,
+                fields="nextPageToken, files(id, name)",
+                pageSize=100,
+                pageToken=page_token,
+            )
+            .execute()
+        )
+        for f in res.get("files", []):
+            if f["name"].lower().endswith("_unlocked.pdf"):
+                continue
+            items.append(f)
+        page_token = res.get("nextPageToken")
+        if not page_token:
+            break
+    return items
+
+
+def download_pdf(service, file_id: str, dest_path: Path) -> None:
+    request = service.files().get_media(fileId=file_id)
+    with open(dest_path, "wb") as fh:
+        downloader = MediaIoBaseDownload(fh, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+
+
+def try_unlock_pdf(src_path: Path, out_path: Path, password: str) -> str:
+    """
+    Returns:
+      'unlocked'    -> encrypted and decrypted with password
+      'unencrypted' -> not encrypted; left untouched
+      'failed'      -> encrypted but password failed; left untouched
+    """
+    reader = PdfReader(str(src_path))
     if not reader.is_encrypted:
-        print(f"[SKIP] Already unlocked: {file_name}")
-        continue
+        return "unencrypted"
 
-    if reader.decrypt(PDF_PASSWORD) == 0:
-        print(f"[ERROR] Failed to decrypt: {file_name}")
-        continue
+    if reader.decrypt(password) == 0:
+        return "failed"
 
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
 
-    unlocked_stream = io.BytesIO()
-    writer.write(unlocked_stream)
-    unlocked_stream.seek(0)
+    with open(out_path, "wb") as out_fh:
+        writer.write(out_fh)
+    return "unlocked"
 
-    media = MediaIoBaseUpload(unlocked_stream, mimetype="application/pdf", resumable=True)
-    drive_service.files().create(
-        body={"name": file_name, "parents": [SOURCE_FOLDER_ID]},
+
+def upload_unlocked_pdf(service, folder_id: str, local_path: Path, target_name: str) -> None:
+    media = MediaFileUpload(str(local_path), mimetype="application/pdf", resumable=False)
+    service.files().create(
+        body={"name": target_name, "parents": [folder_id]},
         media_body=media,
-        fields="id, name",
+        fields="id",
     ).execute()
 
-    previous_parents = ",".join(f.get("parents", []))
-    drive_service.files().update(
+
+def move_file_to_folder(service, file_id: str, old_parent_id: str, new_parent_id: str) -> None:
+    service.files().update(
         fileId=file_id,
-        addParents=ARCHIVE_FOLDER_ID,
-        removeParents=previous_parents,
+        addParents=new_parent_id,
+        removeParents=old_parent_id,
         fields="id, parents",
     ).execute()
 
-    print(f"[UNLOCKED] Saved unlocked copy and archived original: {file_name}")
+
+def process_folder(service, folder_name: str, folder_id: str, pdf_password: str, tmp: Path) -> None:
+    print(f"--- Processing folder: {folder_name} ---")
+    locked_folder_id = find_or_create_locked_folder(service, folder_id)
+    candidates = list_candidate_pdfs(service, folder_id)
+
+    for item in candidates:
+        file_id = item["id"]
+        name = item["name"]
+        unlocked_name = f"{Path(name).stem}_unlocked.pdf"
+
+        if file_exists_in_folder(service, folder_id, unlocked_name) or file_exists_in_folder(
+            service, locked_folder_id, name
+        ):
+            print(f"[{folder_name}] SKIP (already processed): {name}")
+            continue
+
+        src_file = tmp / "input.pdf"
+        out_file = tmp / "unlocked.pdf"
+        download_pdf(service, file_id, src_file)
+
+        status = try_unlock_pdf(src_file, out_file, pdf_password)
+        if status == "unlocked":
+            upload_unlocked_pdf(service, folder_id, out_file, unlocked_name)
+            move_file_to_folder(service, file_id, folder_id, locked_folder_id)
+            print(f"[{folder_name}] UNLOCKED: {name} -> {unlocked_name} (original moved to Locked/)")
+        elif status == "unencrypted":
+            print(f"[{folder_name}] SKIP (not encrypted): {name}")
+        else:
+            print(f"[{folder_name}] FAILED (password did not match): {name}")
+
+
+def main() -> None:
+    pdf_password = os.environ["PDF_PASSWORD"]
+    folders = load_watched_folders()
+    service = get_drive_service()
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        for folder in folders:
+            process_folder(
+                service=service,
+                folder_name=folder["name"],
+                folder_id=folder["id"],
+                pdf_password=pdf_password,
+                tmp=tmp,
+            )
+
+
+if __name__ == "__main__":
+    main()
