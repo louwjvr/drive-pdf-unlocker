@@ -2,16 +2,12 @@ name: Unlock Drive PDFs
 
 on:
   schedule:
-    - cron: "0 6 * * *" # Runs daily at 06:00 UTC (08:00 SAST)
-  workflow_dispatch: # Enables manual runs from the Actions tab
-
-permissions:
-  contents: read
+    - cron: "0 * * * *"
+  workflow_dispatch:
 
 jobs:
-  run-unlock-script:
+  unlock:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,13 +18,12 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pypdf google-api-python-client google-auth
+        run: pip install pypdf google-api-python-client google-auth
 
       - name: Run unlock_drive_pdfs.py
         env:
+          DRIVE_FOLDERS_JSON: ${{ secrets.DRIVE_FOLDERS_JSON }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
           PDF_PASSWORD: ${{ secrets.PDF_PASSWORD }}
           GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
-          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
         run: python unlock_drive_pdfs.py
