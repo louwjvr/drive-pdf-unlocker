@@ -3,21 +3,37 @@ import os
 import tempfile
 from pathlib import Path
 
-from google.oauth2 import service_account
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from pypdf import PdfReader, PdfWriter
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
+TOKEN_URI = "https://oauth2.googleapis.com/token"
 LOCKED_SUBFOLDER_NAME = "Locked"
 DEFAULT_FOLDERS_FILE = Path("folders.json")
 
 
 def get_drive_service():
-    creds_info = json.loads(os.environ["GDRIVE_SA_JSON"])
-    creds = service_account.Credentials.from_service_account_info(
-        creds_info, scopes=SCOPES
+    client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+    refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip()
+
+    if not (client_id and client_secret and refresh_token):
+        raise RuntimeError(
+            "Missing GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, or GOOGLE_REFRESH_TOKEN."
+        )
+
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri=TOKEN_URI,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=SCOPES,
     )
+    creds.refresh(Request())
     return build("drive", "v3", credentials=creds)
 
 
@@ -198,32 +214,3 @@ def process_folder(service, folder_name: str, folder_id: str, pdf_password: str,
         download_pdf(service, file_id, src_file)
 
         status = try_unlock_pdf(src_file, out_file, pdf_password)
-        if status == "unlocked":
-            upload_unlocked_pdf(service, folder_id, out_file, unlocked_name)
-            move_file_to_folder(service, file_id, folder_id, locked_folder_id)
-            print(f"[{folder_name}] UNLOCKED: {name} -> {unlocked_name} (original moved to Locked/)")
-        elif status == "unencrypted":
-            print(f"[{folder_name}] SKIP (not encrypted): {name}")
-        else:
-            print(f"[{folder_name}] FAILED (password did not match): {name}")
-
-
-def main() -> None:
-    pdf_password = os.environ["PDF_PASSWORD"]
-    folders = load_watched_folders()
-    service = get_drive_service()
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp = Path(tmp_dir)
-        for folder in folders:
-            process_folder(
-                service=service,
-                folder_name=folder["name"],
-                folder_id=folder["id"],
-                pdf_password=pdf_password,
-                tmp=tmp,
-            )
-
-
-if __name__ == "__main__":
-    main()
