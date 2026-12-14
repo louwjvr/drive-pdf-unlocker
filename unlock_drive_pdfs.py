@@ -41,6 +41,11 @@ def escape_q(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+def sanitize_stem(name: str) -> str:
+    stem = Path(name).stem
+    return stem.replace("/", "_").replace("\\", "_")
+
+
 def load_watched_folders() -> list[dict[str, str]]:
     """
     Loads watched folders from:
@@ -201,12 +206,10 @@ def process_folder(service, folder_name: str, folder_id: str, pdf_password: str,
     for item in candidates:
         file_id = item["id"]
         name = item["name"]
-        unlocked_name = f"{Path(name).stem}_unlocked.pdf"
+        unlocked_name = f"{sanitize_stem(name)}_unlocked.pdf"
 
-        if file_exists_in_folder(service, folder_id, unlocked_name) or file_exists_in_folder(
-            service, locked_folder_id, name
-        ):
-            print(f"[{folder_name}] SKIP (already processed): {name}")
+        if file_exists_in_folder(service, folder_id, unlocked_name):
+            print(f"[{folder_name}] SKIP (_unlocked.pdf already exists): {name}")
             continue
 
         src_file = tmp / "input.pdf"
