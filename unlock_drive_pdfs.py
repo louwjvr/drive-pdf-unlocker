@@ -214,3 +214,32 @@ def process_folder(service, folder_name: str, folder_id: str, pdf_password: str,
         download_pdf(service, file_id, src_file)
 
         status = try_unlock_pdf(src_file, out_file, pdf_password)
+        if status == "unlocked":
+            upload_unlocked_pdf(service, folder_id, out_file, unlocked_name)
+            move_file_to_folder(service, file_id, folder_id, locked_folder_id)
+            print(f"[{folder_name}] UNLOCKED: {name} -> {unlocked_name} (original moved to Locked/)")
+        elif status == "unencrypted":
+            print(f"[{folder_name}] SKIP (not encrypted): {name}")
+        else:
+            print(f"[{folder_name}] FAILED (password did not match): {name}")
+
+
+def main() -> None:
+    pdf_password = os.environ["PDF_PASSWORD"]
+    folders = load_watched_folders()
+    service = get_drive_service()
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        for folder in folders:
+            process_folder(
+                service=service,
+                folder_name=folder["name"],
+                folder_id=folder["id"],
+                pdf_password=pdf_password,
+                tmp=tmp,
+            )
+
+
+if __name__ == "__main__":
+    main()
